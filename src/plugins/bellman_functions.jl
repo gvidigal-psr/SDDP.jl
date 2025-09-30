@@ -119,12 +119,12 @@ function _add_cut_constraint_to_model(V::ConvexApproximation, cut::Cut)
     end
     expr = @expression(
         model,
-        V.theta + yᵀμ - sum(cut.coefficients[i] * x for (i, x) in V.states)
+        V.theta + yᵀμ - sum(round(cut.coefficients[i], digits = 2) * x for (i, x) in V.states)
     )
     cut.constraint_ref = if JuMP.objective_sense(model) == MOI.MIN_SENSE
-        @constraint(model, expr >= cut.intercept)
+        @constraint(model, expr >= round(cut.intercept, digits = 2))
     else
-        @constraint(model, expr <= cut.intercept)
+        @constraint(model, expr <= round(cut.intercept, digits = 2))
     end
     return
 end
@@ -641,6 +641,7 @@ function write_cuts_to_file(
     write_only_selected_cuts::Bool = false,
 ) where {T}
     cuts = Dict{String,Any}[]
+    largest_intercept_per_node = Float64[]
     for (node_name, node) in model.nodes
         if node.objective_state !== nothing || node.belief_state !== nothing
             error(
@@ -655,6 +656,7 @@ function write_cuts_to_file(
             "risk_set_cuts" => Vector{Float64}[],
         )
         oracle = node.bellman_function.global_theta
+        largest_intercept = -Inf
         for (cut, state) in zip(oracle.cuts, oracle.sampled_states)
             if write_only_selected_cuts && cut.constraint_ref === nothing
                 continue
@@ -663,6 +665,7 @@ function write_cuts_to_file(
             for (key, π) in cut.coefficients
                 intercept += π * state.state[key]
             end
+            largest_intercept = max(largest_intercept, intercept)
             push!(
                 node_cuts["single_cuts"],
                 Dict(
@@ -672,6 +675,7 @@ function write_cuts_to_file(
                 ),
             )
         end
+        push!(largest_intercept_per_node, largest_intercept)
         for (i, theta) in enumerate(node.bellman_function.local_thetas)
             for (cut, state) in zip(theta.cuts, theta.sampled_states)
                 if write_only_selected_cuts && cut.constraint_ref === nothing
@@ -700,7 +704,7 @@ function write_cuts_to_file(
     open(filename, "w") do io
         return write(io, JSON.json(cuts))
     end
-    return
+    return -maximum(largest_intercept_per_node)
 end
 
 _node_name_parser(::Type{Int}, name::String) = parse(Int, name)
@@ -763,6 +767,10 @@ function read_cuts_from_file(
         node = model[node_name]
         bf = node.bellman_function
         # Loop through and add the single-cuts.
+        largest_intercept = -Inf
+        for json_cut in node_cuts["single_cuts"]
+            largest_intercept = max(largest_intercept, json_cut["intercept"])
+        end
         for json_cut in node_cuts["single_cuts"]
             has_state = haskey(json_cut, "state")
             state = if has_state
@@ -772,7 +780,7 @@ function read_cuts_from_file(
             end
             _add_cut(
                 bf.global_theta,
-                json_cut["intercept"],
+                json_cut["intercept"] - largest_intercept,
                 Dict(Symbol(k) => v for (k, v) in json_cut["coefficients"]),
                 state,
                 nothing,
